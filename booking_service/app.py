@@ -27,7 +27,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -76,8 +76,24 @@ CLEANUP_VERIFY_ATTEMPTS = max(1, int(os.getenv("CLEANUP_VERIFY_ATTEMPTS", "3")))
 CLEANUP_RETRY_DELAY = max(0.0, float(os.getenv("CLEANUP_RETRY_DELAY_SECONDS", "0.2")))
 MAX_BUILD_LOG_CHARS = max(1024, int(os.getenv("MAX_BUILD_LOG_CHARS", "20000")))
 
+# Early return of a feature's seat as soon as that feature's build phase is
+# done and no later phase needs it (today: the synthesis seat is returned
+# while the timing phase is still running).  The release call is fire-and-
+# forget from the build's point of view and uses its own short timeout; its
+# holder-scoped reconciliation runs in a detached task.
+EARLY_RELEASE_ENABLED = os.getenv(
+    "EARLY_RELEASE_ENABLED", "true"
+).strip().lower() in {"1", "true", "yes", "on"}
+EARLY_RELEASE_TIMEOUT = max(
+    0.1, float(os.getenv("EARLY_RELEASE_TIMEOUT_SECONDS", "3"))
+)
+
+# Must stay in sync with PHASE_MARKER in booking_service/sample_build.py.
+PHASE_MARKER = "@@CI_PHASE@@"
+
 JOBS: dict[str, dict[str, Any]] = {}
 _TASKS: set[asyncio.Task] = set()
+_EARLY_TASKS: set[asyncio.Task] = set()
 _RUNNING_PROCS: set[asyncio.subprocess.Process] = set()
 _STATE_LOCK = asyncio.Lock()
 
@@ -277,7 +293,78 @@ async def _append_build_output(job_id: str, text: str) -> None:
         job["updated_at"] = _now()
 
 
-async def _run_sample_build(job_id: str, features: list[str]) -> dict[str, Any]:
+async def _handle_build_line(
+    job_id: str,
+    line: str,
+    on_phase: Callable[[str, dict[str, Any]], Awaitable[None]] | None,
+) -> None:
+    """Parse one stdout line for a ``@@CI_PHASE@@`` marker and update the
+    job's phase timeline.  Marker lines stay in the build log too."""
+    stripped = line.strip()
+    if not stripped.startswith(PHASE_MARKER):
+        return
+    try:
+        payload = json.loads(stripped[len(PHASE_MARKER):].strip())
+    except (ValueError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    phase = payload.get("phase")
+    event = payload.get("event")
+    if not isinstance(phase, str) or event not in {"started", "completed"}:
+        return
+
+    if event == "started":
+        async with _STATE_LOCK:
+            job = JOBS.get(job_id)
+            if job is None:
+                return
+            job["build"]["phase"] = phase
+            job["build"]["phases"].append(
+                {
+                    "feature": phase,
+                    "started_at": _now(),
+                    "completed_at": None,
+                    "duration_seconds": payload.get("duration_seconds"),
+                    "elapsed_seconds": None,
+                }
+            )
+            job["updated_at"] = _now()
+        await _event(
+            job_id,
+            "build_phase_started",
+            phase=phase,
+            duration_seconds=payload.get("duration_seconds"),
+        )
+    else:
+        async with _STATE_LOCK:
+            job = JOBS.get(job_id)
+            if job is None:
+                return
+            for item in reversed(job["build"]["phases"]):
+                if item.get("feature") == phase and item.get("completed_at") is None:
+                    item["completed_at"] = _now()
+                    item["elapsed_seconds"] = payload.get("elapsed_seconds")
+                    break
+            job["build"]["phase"] = phase
+            job["updated_at"] = _now()
+        await _event(
+            job_id,
+            "build_phase_completed",
+            phase=phase,
+            elapsed_seconds=payload.get("elapsed_seconds"),
+        )
+        # Early release is only allowed once the phase has actually finished:
+        # the seat must stay held for the whole phase.
+        if on_phase is not None:
+            await on_phase(phase, payload)
+
+
+async def _run_sample_build(
+    job_id: str,
+    features: list[str],
+    on_phase: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+) -> dict[str, Any]:
     cmd = [
         sys.executable,
         "-m",
@@ -313,6 +400,8 @@ async def _run_sample_build(job_id: str, features: list[str]) -> dict[str, Any]:
             "finished_at": None,
             "duration_seconds": None,
             "exit_code": None,
+            "phase": None,
+            "phases": [],
             "log": "",
             "log_truncated": False,
             "output_bytes": 0,
@@ -323,11 +412,19 @@ async def _run_sample_build(job_id: str, features: list[str]) -> dict[str, Any]:
 
     async def pump() -> None:
         assert proc.stdout is not None
+        line_buffer = ""
         while True:
             chunk = await proc.stdout.read(4096)
             if not chunk:
                 break
-            await _append_build_output(job_id, chunk.decode("utf-8", "replace"))
+            text = chunk.decode("utf-8", "replace")
+            await _append_build_output(job_id, text)
+            line_buffer += text
+            while "\n" in line_buffer:
+                line, line_buffer = line_buffer.split("\n", 1)
+                await _handle_build_line(job_id, line, on_phase)
+        if line_buffer.strip():
+            await _handle_build_line(job_id, line_buffer, on_phase)
 
     pump_task = asyncio.create_task(pump())
     try:
@@ -371,6 +468,177 @@ async def _run_sample_build(job_id: str, features: list[str]) -> dict[str, Any]:
     return result
 
 
+async def _release_token_once(
+    client: httpx.AsyncClient, service: str, token: str, timeout: float
+) -> dict[str, Any]:
+    """POST one token release.  Never raises; returns a JSON-friendly record."""
+    started = time.monotonic()
+    try:
+        response = await client.post(
+            f"{SERVICES[service]}/leases/{token}/release",
+            timeout=httpx.Timeout(timeout),
+        )
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        info: dict[str, Any] = {
+            "http_status": response.status_code,
+            "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            "released": bool(body.get("released")) if isinstance(body, dict) else False,
+        }
+        if response.status_code == 200 and isinstance(body, dict) and body.get("released"):
+            info["outcome"] = "released"
+        elif response.status_code == 200:
+            info["outcome"] = (
+                "not_found"
+                if isinstance(body, dict) and body.get("reason") == "not_found"
+                else "not_released"
+            )
+        else:
+            info["outcome"] = "error"
+            info["detail"] = body if isinstance(body, dict) else response.text[:500]
+        return info
+    except httpx.TimeoutException as exc:
+        return {
+            "outcome": "timeout",
+            "released": False,
+            "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            "timeout_seconds": timeout,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    except httpx.HTTPError as exc:
+        return {
+            "outcome": "error",
+            "released": False,
+            "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+async def _recover_and_verify(
+    client: httpx.AsyncClient, service: str, holder_id: str
+) -> dict[str, Any]:
+    """Recover every lease of ``holder_id`` on one service, then verify the
+    holder owns nothing, retrying recovery on a non-zero/unknown count."""
+    errors: list[str] = []
+
+    recovered: int | None = None
+    try:
+        response = await client.post(
+            f"{SERVICES[service]}/recover",
+            json={"holder_id": holder_id},
+            timeout=httpx.Timeout(CLEANUP_TIMEOUT),
+        )
+        body = response.json()
+        recovered = int(body.get("count", 0)) if isinstance(body, dict) else 0
+        if response.status_code >= 400:
+            errors.append(f"{service}: recover returned HTTP {response.status_code}")
+    except (httpx.HTTPError, ValueError) as exc:
+        recovered = -1
+        errors.append(f"{service}: recover failed: {exc}")
+
+    remaining: int | None = None
+    attempts_used = 0
+    verified = False
+    for attempt in range(1, CLEANUP_VERIFY_ATTEMPTS + 1):
+        attempts_used = attempt
+        try:
+            response = await client.get(
+                f"{SERVICES[service]}/leases",
+                params={"holder_id": holder_id},
+                timeout=httpx.Timeout(CLEANUP_TIMEOUT),
+            )
+            body = response.json()
+            if response.status_code >= 400 or not isinstance(body, dict):
+                remaining = None
+                errors.append(
+                    f"{service}: verify returned HTTP {response.status_code}"
+                )
+            else:
+                remaining = int(body.get("count", 0))
+        except (httpx.HTTPError, ValueError) as exc:
+            remaining = None
+            errors.append(f"{service}: verify failed: {exc}")
+
+        if remaining == 0:
+            verified = True
+            break
+
+        if attempt < CLEANUP_VERIFY_ATTEMPTS:
+            try:
+                await client.post(
+                    f"{SERVICES[service]}/recover",
+                    json={"holder_id": holder_id},
+                    timeout=httpx.Timeout(CLEANUP_TIMEOUT),
+                )
+            except httpx.HTTPError as exc:
+                errors.append(f"{service}: retry recover failed: {exc}")
+            await asyncio.sleep(CLEANUP_RETRY_DELAY)
+
+    seats_after: dict[str, Any] = {}
+    try:
+        response = await client.get(
+            f"{SERVICES[service]}/seats",
+            timeout=httpx.Timeout(CLEANUP_TIMEOUT),
+        )
+        body = response.json()
+        seats_after = {
+            "http_status": response.status_code,
+            "occupied": body.get("occupied") if isinstance(body, dict) else None,
+            "capacity": body.get("capacity") if isinstance(body, dict) else None,
+            "seats": body.get("seats") if isinstance(body, dict) else None,
+        }
+    except (httpx.HTTPError, ValueError) as exc:
+        seats_after = {"http_status": None, "error": str(exc)}
+
+    return {
+        "service": service,
+        "recovered": recovered,
+        "remaining_after_recover": remaining,
+        "verify_attempts": attempts_used,
+        "verified_absent": verified,
+        "seats_after": seats_after,
+        "errors": errors,
+    }
+
+
+async def _cleanup_one_service(
+    client: httpx.AsyncClient,
+    service: str,
+    holder_id: str,
+    token: str | None,
+) -> dict[str, Any]:
+    """Full closing sweep for one service: release the known token (if any),
+    then holder-scoped recover + verify.  Never raises."""
+    started = time.monotonic()
+    if token:
+        release_info = await _release_token_once(
+            client, service, token, CLEANUP_TIMEOUT
+        )
+    else:
+        release_info = {"attempted": False, "outcome": "skipped", "released": False}
+
+    reconcile = await _recover_and_verify(client, service, holder_id)
+    errors = list(reconcile["errors"])
+    outcome = release_info.get("outcome")
+    http_status = release_info.get("http_status")
+    if outcome in {"timeout", "error"} or (
+        isinstance(http_status, int) and http_status >= 400
+    ):
+        errors.append(
+            f"{service}: token release did not succeed "
+            f"(outcome={outcome}, error={release_info.get('error') or release_info.get('detail')})"
+        )
+
+    return {
+        **reconcile,
+        "release": release_info,
+        "errors": errors,
+        "duration_seconds": _duration(started),
+    }
+
+
 async def _cleanup_attempt(
     client: httpx.AsyncClient,
     services: list[str],
@@ -379,7 +647,13 @@ async def _cleanup_attempt(
     failure: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Release seats we hold tokens for, then recover by holder id on every
-    service this attempt touched.  Finally verify the holder owns nothing."""
+    service this attempt touched and verify the holder owns nothing.
+
+    Per-service sweeps run concurrently: a slow or timed-out release on one
+    feature (e.g. synthesis still being reconciled after its early return)
+    never blocks returning the other feature's seat (timing) right after the
+    build process exits.
+    """
     started = time.monotonic()
     settle = 0.0
     if failure and failure.get("reason") in {"receipt_timeout", "license_unavailable"}:
@@ -389,125 +663,144 @@ async def _cleanup_attempt(
         if settle:
             await asyncio.sleep(settle)
 
-    errors: list[str] = []
-    releases: dict[str, Any] = {}
-    for service in services:
-        entry = acquisition.get(service) or {}
-        token = entry.get("token")
-        if not token:
-            continue
-        try:
-            response = await client.post(
-                f"{SERVICES[service]}/leases/{token}/release",
-                timeout=httpx.Timeout(CLEANUP_TIMEOUT),
-            )
-            body = response.json()
-            releases[service] = {
-                "http_status": response.status_code,
-                "released": bool(body.get("released")) if isinstance(body, dict) else False,
-            }
-            if response.status_code >= 400:
-                errors.append(
-                    f"{service}: release returned HTTP {response.status_code}"
-                )
-        except httpx.HTTPError as exc:
-            releases[service] = {"released": False, "error": str(exc)}
-            errors.append(f"{service}: release failed: {exc}")
+    async def _sweep(service: str) -> dict[str, Any]:
+        token = (acquisition.get(service) or {}).get("token")
+        return await _cleanup_one_service(client, service, holder_id, token)
 
-    recovered: dict[str, int] = {}
-    for service in services:
-        try:
-            response = await client.post(
-                f"{SERVICES[service]}/recover",
-                json={"holder_id": holder_id},
-                timeout=httpx.Timeout(CLEANUP_TIMEOUT),
-            )
-            body = response.json()
-            recovered[service] = int(body.get("count", 0)) if isinstance(body, dict) else 0
-            if response.status_code >= 400:
-                errors.append(
-                    f"{service}: recover returned HTTP {response.status_code}"
-                )
-        except (httpx.HTTPError, ValueError) as exc:
-            recovered[service] = -1
-            errors.append(f"{service}: recover failed: {exc}")
+    results = await asyncio.gather(*(_sweep(service) for service in services))
+    by_service = {result["service"]: result for result in results}
 
-    remaining: dict[str, int | None] = {service: None for service in services}
-    verify_errors: list[str] = []
-    attempts_used = 0
-    verified = False
-    for attempt in range(1, CLEANUP_VERIFY_ATTEMPTS + 1):
-        attempts_used = attempt
-        verify_errors = []
-        for service in services:
-            try:
-                response = await client.get(
-                    f"{SERVICES[service]}/leases",
-                    params={"holder_id": holder_id},
-                    timeout=httpx.Timeout(CLEANUP_TIMEOUT),
-                )
-                body = response.json()
-                if response.status_code >= 400 or not isinstance(body, dict):
-                    remaining[service] = None
-                    verify_errors.append(
-                        f"{service}: verify returned HTTP {response.status_code}"
-                    )
-                else:
-                    remaining[service] = int(body.get("count", 0))
-            except (httpx.HTTPError, ValueError) as exc:
-                remaining[service] = None
-                verify_errors.append(f"{service}: verify failed: {exc}")
+    releases: dict[str, Any] = {
+        service: by_service[service]["release"] for service in services
+    }
+    recovered: dict[str, int | None] = {
+        service: by_service[service]["recovered"] for service in services
+    }
+    remaining: dict[str, int | None] = {
+        service: by_service[service]["remaining_after_recover"]
+        for service in services
+    }
+    seats_after: dict[str, Any] = {
+        service: by_service[service]["seats_after"] for service in services
+    }
+    errors: list[str] = [
+        error for result in results for error in result["errors"]
+    ]
+    verify_attempts = max((result["verify_attempts"] for result in results), default=0)
+    verified = all(result["verified_absent"] for result in results)
 
-        if all(value == 0 for value in remaining.values()):
-            verified = True
-            break
-
-        if attempt < CLEANUP_VERIFY_ATTEMPTS:
-            for service in services:
-                if remaining.get(service) in (None,) or remaining.get(service, 0) > 0:
-                    try:
-                        await client.post(
-                            f"{SERVICES[service]}/recover",
-                            json={"holder_id": holder_id},
-                            timeout=httpx.Timeout(CLEANUP_TIMEOUT),
-                        )
-                    except httpx.HTTPError as exc:
-                        errors.append(f"{service}: retry recover failed: {exc}")
-            await asyncio.sleep(CLEANUP_RETRY_DELAY)
-
-    seats_after: dict[str, Any] = {}
-    for service in services:
-        try:
-            response = await client.get(
-                f"{SERVICES[service]}/seats",
-                timeout=httpx.Timeout(CLEANUP_TIMEOUT),
-            )
-            body = response.json()
-            seats_after[service] = {
-                "http_status": response.status_code,
-                "occupied": body.get("occupied") if isinstance(body, dict) else None,
-                "capacity": body.get("capacity") if isinstance(body, dict) else None,
-                "seats": body.get("seats") if isinstance(body, dict) else None,
-            }
-        except (httpx.HTTPError, ValueError) as exc:
-            seats_after[service] = {"http_status": None, "error": str(exc)}
-
-    ok = verified and not any(value != 0 for value in remaining.values())
+    ok = verified and all(value == 0 for value in remaining.values())
     return {
         "ok": ok,
         "holder_id": holder_id,
-        "services": services,
+        "services": list(services),
         "settle_seconds": settle,
         "released_tokens": releases,
         "recovered": recovered,
         "remaining_after_recover": remaining,
-        "verify_attempts": attempts_used,
+        "verify_attempts": verify_attempts,
         "verified_absent": verified,
         "seats_after": seats_after,
-        "errors": errors + verify_errors,
+        "per_service": results,
+        "errors": errors,
         "duration_seconds": _duration(started),
         "checked_at": _now(),
     }
+
+
+async def _patch_early_release(job_id: str, service: str, **fields: Any) -> None:
+    async with _STATE_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            return
+        record = job["early_release"].setdefault(service, {"service": service})
+        record.update(fields)
+        job["updated_at"] = _now()
+
+
+async def _early_release_seat(
+    job_id: str, service: str, holder_id: str, token: str
+) -> None:
+    """Background early-return + reconciliation for one finished phase's seat.
+
+    The token release uses the short ``EARLY_RELEASE_TIMEOUT`` so a slow
+    release cannot hold anything up; whether the receipt comes back or not,
+    a holder-scoped recover + verify loop then makes sure this job owns no
+    seat on the service.  The task is detached from the job's build wait, so
+    the timing phase and the timing seat's exit cleanup never wait on it.
+    """
+    await _patch_early_release(
+        job_id,
+        service,
+        holder_id=holder_id,
+        status="releasing",
+        started_at=_now(),
+        timeout_seconds=EARLY_RELEASE_TIMEOUT,
+        release=None,
+        reconcile=None,
+        finished_at=None,
+        duration_seconds=None,
+    )
+    await _event(
+        job_id,
+        "seat_early_release_started",
+        service=service,
+        timeout_seconds=EARLY_RELEASE_TIMEOUT,
+    )
+    started = time.monotonic()
+
+    try:
+        async with httpx.AsyncClient() as client:
+            release_info = await _release_token_once(
+                client, service, token, EARLY_RELEASE_TIMEOUT
+            )
+            await _patch_early_release(job_id, service, release=release_info)
+            reconcile = await _recover_and_verify(client, service, holder_id)
+            await _patch_early_release(job_id, service, reconcile=reconcile)
+    except Exception as exc:  # defensive: record and let final cleanup sweep
+        logger.exception("early release task %s/%s crashed", job_id, service)
+        await _patch_early_release(
+            job_id,
+            service,
+            reconcile={"verified_absent": False, "errors": [f"task crashed: {exc}"]},
+        )
+        release_info = {"outcome": "error", "released": False, "error": str(exc)}
+        reconcile = {"verified_absent": False, "remaining_after_recover": None}
+
+    release_ok = release_info.get("outcome") == "released"
+    verified_absent = bool(reconcile.get("verified_absent"))
+    if release_ok and verified_absent:
+        status = "released"
+    elif verified_absent:
+        # The release receipt failed/timed out, but holder-scoped
+        # reconciliation still cleared this job's seat.
+        status = "reconciled"
+    else:
+        status = "failed"
+
+    await _patch_early_release(
+        job_id,
+        service,
+        status=status,
+        finished_at=_now(),
+        duration_seconds=_duration(started),
+    )
+    await _event(
+        job_id,
+        f"seat_early_release_{status}",
+        service=service,
+        release_outcome=release_info.get("outcome"),
+        verified_absent=verified_absent,
+        remaining=reconcile.get("remaining_after_recover"),
+    )
+    logger.info(
+        "early release job=%s service=%s status=%s release=%s verified=%s",
+        job_id,
+        service,
+        status,
+        release_info.get("outcome"),
+        verified_absent,
+    )
 
 
 async def _execute_job(job_id: str) -> None:
@@ -524,9 +817,49 @@ async def _execute_job(job_id: str) -> None:
     failure: dict[str, Any] | None = None
     build_result: dict[str, Any] | None = None
     cancelled = False
+    early_scheduled: set[str] = set()
 
     await _patch(job_id, status="acquiring", started_at=_now())
     await _event(job_id, "acquiring", services=ordered_services, holder_id=holder_id)
+
+    async def on_phase_completed(
+        phase: str, _payload: dict[str, Any]
+    ) -> None:
+        """A build phase finished.  Early-return the phase's seat when a
+        later phase still runs and therefore no remaining work needs that
+        license.  The release task is detached: this callback never waits for
+        the release receipt, so the next phase (timing) keeps running."""
+        if not EARLY_RELEASE_ENABLED or phase not in ordered_services:
+            return
+        phase_index = ordered_services.index(phase)
+        if phase_index >= len(ordered_services) - 1:
+            # Last phase: its seat is returned by the exit cleanup.
+            return
+        if phase in early_scheduled:
+            # Defensive: a duplicate completion marker must not schedule a
+            # second release task racing on the same token.
+            return
+        token = (acquisition.get(phase) or {}).get("token")
+        if not token:
+            logger.warning(
+                "job=%s phase=%s completed but no token on record; skip early release",
+                job_id,
+                phase,
+            )
+            return
+        early_scheduled.add(phase)
+        task = asyncio.create_task(
+            _early_release_seat(job_id, phase, holder_id, token),
+            name=f"early-release:{job_id}:{phase}",
+        )
+        _EARLY_TASKS.add(task)
+        task.add_done_callback(_EARLY_TASKS.discard)
+        await _event(
+            job_id,
+            "early_release_scheduled",
+            service=phase,
+            awaiting_phases=ordered_services[phase_index + 1 :],
+        )
 
     async with httpx.AsyncClient() as client:
         try:
@@ -561,7 +894,9 @@ async def _execute_job(job_id: str) -> None:
                     "all_seats_acquired",
                     services=ordered_services,
                 )
-                build_result = await _run_sample_build(job_id, ordered_services)
+                build_result = await _run_sample_build(
+                    job_id, ordered_services, on_phase=on_phase_completed
+                )
                 if build_result["exit_code"] != 0:
                     failure = {
                         "stage": "build",
@@ -675,7 +1010,11 @@ async def _run_job(job_id: str) -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info(
-        "booking service ready: services=%s timeout=%.1fs", SERVICES, ACQUIRE_TIMEOUT
+        "booking service ready: services=%s timeout=%.1fs early_release=%s(%.1fs)",
+        SERVICES,
+        ACQUIRE_TIMEOUT,
+        EARLY_RELEASE_ENABLED,
+        EARLY_RELEASE_TIMEOUT,
     )
     yield
     logger.info("booking service stopping: cancelling %d job(s)", len(_TASKS))
@@ -684,6 +1023,13 @@ async def lifespan(_: FastAPI):
     if _TASKS:
         # Shutdown must let each job finish returning its seats.
         await asyncio.gather(*_TASKS, return_exceptions=True)
+    # Detached early-release reconciliation tasks: the job cleanups above have
+    # already swept every touched service by holder, so cancelling stragglers
+    # is safe; give them a moment to finish their own idempotent sweep.
+    for task in list(_EARLY_TASKS):
+        task.cancel()
+    if _EARLY_TASKS:
+        await asyncio.gather(*_EARLY_TASKS, return_exceptions=True)
     for proc in list(_RUNNING_PROCS):
         if proc.returncode is None:
             try:
@@ -715,6 +1061,8 @@ async def healthz() -> dict[str, Any]:
         "status": "ok",
         "services": SERVICES,
         "acquire_timeout_seconds": ACQUIRE_TIMEOUT,
+        "early_release_enabled": EARLY_RELEASE_ENABLED,
+        "early_release_timeout_seconds": EARLY_RELEASE_TIMEOUT,
         "jobs": len(JOBS),
         "active_jobs": active,
         "checked_at": _now(),
@@ -742,6 +1090,7 @@ async def create_job(request: CreateJobRequest) -> JSONResponse:
         "finished_at": None,
         "failure": None,
         "acquisition": {},
+        "early_release": {},
         "build": {
             "started": False,
             "pid": None,
@@ -750,6 +1099,8 @@ async def create_job(request: CreateJobRequest) -> JSONResponse:
             "finished_at": None,
             "duration_seconds": None,
             "exit_code": None,
+            "phase": None,
+            "phases": [],
             "log": "",
             "log_truncated": False,
             "output_bytes": 0,

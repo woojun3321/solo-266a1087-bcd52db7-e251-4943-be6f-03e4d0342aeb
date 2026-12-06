@@ -12,6 +12,10 @@ Fault modes:
     withheld and finally turned into a 504 "receipt lost" reply.  If the
     caller's timeout is shorter than this delay it sees a read timeout; either
     way the seat stays leased until it is released or recovered by holder id.
+  * release_delay_ms - a release request is delayed before the token is
+    removed.  A caller with a shorter release timeout gives up while the seat
+    is still occupied; the release still completes later (and a holder-scoped
+    recover is the fast reconciliation path).
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ CAPACITY = max(1, int(os.getenv("LICENSE_CAPACITY", "1")))
 fault: dict[str, int] = {
     "slow_response_ms": max(0, int(os.getenv("LICENSE_SLOW_RESPONSE_MS", "0"))),
     "drop_receipt_ms": max(0, int(os.getenv("LICENSE_DROP_RECEIPT_MS", "0"))),
+    "release_delay_ms": max(0, int(os.getenv("LICENSE_RELEASE_DELAY_MS", "0"))),
 }
 
 leases: dict[str, dict] = {}
@@ -62,6 +67,7 @@ class RecoverRequest(BaseModel):
 class FaultUpdate(BaseModel):
     slow_response_ms: int | None = Field(default=None, ge=0, le=3_600_000)
     drop_receipt_ms: int | None = Field(default=None, ge=0, le=3_600_000)
+    release_delay_ms: int | None = Field(default=None, ge=0, le=3_600_000)
 
 
 def now_iso() -> str:
@@ -212,6 +218,13 @@ async def acquire(request: AcquireRequest):
 
 @app.post("/leases/{token}/release")
 async def release(token: str) -> dict:
+    # Fault injection for the early-return path: delay the release while the
+    # lease is still in the table, so a short client timeout fires first.  The
+    # handler still removes the token afterwards (possibly as a no-op after a
+    # holder-scoped recover swept it).
+    delay_ms = fault.get("release_delay_ms", 0)
+    if delay_ms > 0:
+        await asyncio.sleep(delay_ms / 1000)
     async with state_lock:
         lease = leases.pop(token, None)
     if lease is None:
@@ -254,6 +267,8 @@ async def set_fault(update: FaultUpdate) -> dict:
         fault["slow_response_ms"] = update.slow_response_ms
     if update.drop_receipt_ms is not None:
         fault["drop_receipt_ms"] = update.drop_receipt_ms
+    if update.release_delay_ms is not None:
+        fault["release_delay_ms"] = update.release_delay_ms
     logger.warning("FAULT set to %s", fault)
     return {"service_id": SERVICE_ID, "feature": FEATURE, "fault": dict(fault)}
 

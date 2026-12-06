@@ -10,6 +10,7 @@ services:
       LICENSE_CAPACITY: "1"
       LICENSE_SLOW_RESPONSE_MS: "0"
       LICENSE_DROP_RECEIPT_MS: "0"
+      LICENSE_RELEASE_DELAY_MS: "0"
     ports:
       - "9101:9101"
     healthcheck:
@@ -34,6 +35,7 @@ services:
       LICENSE_CAPACITY: "1"
       LICENSE_SLOW_RESPONSE_MS: "0"
       LICENSE_DROP_RECEIPT_MS: "0"
+      LICENSE_RELEASE_DELAY_MS: "0"
     ports:
       - "9102:9102"
     healthcheck:
@@ -60,7 +62,15 @@ services:
       CLEANUP_SETTLE_SECONDS: "0.4"
       CLEANUP_VERIFY_ATTEMPTS: "3"
       CLEANUP_RETRY_DELAY_SECONDS: "0.2"
-      BUILD_SECONDS: "3"
+      BUILD_SECONDS: "4"
+      # Phase-aware sample build: 4s synthesis then 4s timing so the early
+      # return / interleaving window is easy to observe.
+      SYNTHESIS_PHASE_SECONDS: "4"
+      TIMING_PHASE_SECONDS: "4"
+      # Early synthesis return uses a short timeout; the demo's release
+      # fault (3000ms) therefore exercises the timeout/reconcile path.
+      EARLY_RELEASE_ENABLED: "true"
+      EARLY_RELEASE_TIMEOUT_SECONDS: "1.5"
       SAMPLE_BUILD_EXIT_CODE: "0"
     ports:
       - "9200:9200"

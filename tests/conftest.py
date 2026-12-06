@@ -33,6 +33,7 @@ class Stack:
         build_seconds: float = 2.0,
         acquire_timeout: float = 3.0,
         cleanup_settle: float = 0.5,
+        early_release_timeout: float = 3.0,
         booking_env: dict[str, str] | None = None,
     ) -> None:
         self.procs: list[subprocess.Popen] = []
@@ -44,6 +45,7 @@ class Stack:
         self._build_seconds = build_seconds
         self._acquire_timeout = acquire_timeout
         self._cleanup_settle = cleanup_settle
+        self._early_release_timeout = early_release_timeout
         self._booking_env = booking_env or {}
 
     # -- lifecycle ---------------------------------------------------------
@@ -82,6 +84,8 @@ class Stack:
             "CLEANUP_SETTLE_SECONDS": str(self._cleanup_settle),
             "CLEANUP_VERIFY_ATTEMPTS": "3",
             "CLEANUP_RETRY_DELAY_SECONDS": "0.1",
+            "EARLY_RELEASE_ENABLED": "true",
+            "EARLY_RELEASE_TIMEOUT_SECONDS": str(self._early_release_timeout),
             "BUILD_SECONDS": str(self._build_seconds),
             "PYTHONPATH": str(ROOT),
             **self._booking_env,

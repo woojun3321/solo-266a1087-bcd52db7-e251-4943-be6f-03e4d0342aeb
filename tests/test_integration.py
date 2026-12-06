@@ -61,6 +61,10 @@ def test_each_single_feature_job_only_touches_its_service(stack):
     assert list(timing["acquisition"]) == ["timing"]
     assert synthesis["cleanup"]["services"] == ["synthesis"]
     assert timing["cleanup"]["services"] == ["timing"]
+    # A single-phase job is the last (and only) phase: no early release, the
+    # seat returns through the normal exit cleanup.
+    assert synthesis["early_release"] == {}
+    assert timing["early_release"] == {}
 
 
 def test_jobs_hold_both_seats_for_the_whole_build(stack):
@@ -361,3 +365,222 @@ def test_shutdown_mid_build_stops_process_and_returns_seats(stack_factory):
     assert timed["occupied"] == 0, timed
     assert stack.direct_leases("synthesis", job["job_id"]) == []
     assert stack.direct_leases("timing", job["job_id"]) == []
+
+
+def _event_at(job: dict, event_name: str, **detail: object) -> str | None:
+    """Timestamp of the first matching timeline event (detail subset match)."""
+    for event in job.get("events", []):
+        if event.get("event") != event_name:
+            continue
+        event_detail = event.get("detail") or {}
+        if all(event_detail.get(key) == value for key, value in detail.items()):
+            return event.get("at")
+    return None
+
+
+def test_early_synthesis_release_interleaves_synthesis_job_during_timing(stack_factory):
+    # The both-feature job spends 1s on synthesis and 3s on timing.  Its
+    # synthesis seat must be early-returned right after the synthesis phase,
+    # letting a synthesis-only next job build while the first job is still in
+    # its timing phase.
+    stack = stack_factory(
+        build_seconds=1.0,
+        booking_env={
+            "SYNTHESIS_PHASE_SECONDS": "1.0",
+            "TIMING_PHASE_SECONDS": "3.0",
+        },
+    )
+    first = stack.create_job(["synthesis", "timing"], name="interleave-A")
+
+    early_record = None
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        job = stack.get_job(first["job_id"])
+        early_record = job.get("early_release", {}).get("synthesis")
+        summary = stack.seat_summary()
+        if (
+            early_record is not None
+            and early_record.get("status") == "released"
+            and summary["synthesis"]["occupied"] == 0
+            and summary["timing"]["holders"] == [first["job_id"]]
+        ):
+            break
+        time.sleep(0.05)
+
+    assert early_record is not None and early_record["status"] == "released", early_record
+    assert early_record["release"]["outcome"] == "released"
+    assert early_record["reconcile"]["verified_absent"] is True
+
+    second = stack.create_job(["synthesis"], name="interleave-B")
+    stack.wait_status(second["job_id"], "building", timeout=10)
+
+    # Live interleaving proof through the seat API: B owns synthesis while A
+    # still owns timing.
+    summary = stack.seat_summary()
+    assert summary["synthesis"]["holders"] == [second["job_id"]], summary
+    assert summary["timing"]["holders"] == [first["job_id"]], summary
+
+    first_done = stack.wait_terminal(first["job_id"], timeout=25)
+    second_done = stack.wait_terminal(second["job_id"], timeout=20)
+    assert first_done["status"] == "succeeded", first_done
+    assert second_done["status"] == "succeeded", second_done
+    assert first_done["early_release"]["synthesis"]["status"] == "released"
+    assert first_done["cleanup"]["ok"] is True
+    assert first_done["cleanup"]["remaining_after_recover"] == {
+        "synthesis": 0,
+        "timing": 0,
+    }
+
+    # Timeline ordering: synthesis phase done -> early release -> first
+    # process exits; the second job started before that exit.
+    phase_done_at = _event_at(first_done, "build_phase_completed", phase="synthesis")
+    early_at = _event_at(first_done, "seat_early_release_released", service="synthesis")
+    a_exited_at = _event_at(first_done, "build_exited")
+    b_started_at = _event_at(second_done, "build_started")
+    assert phase_done_at is not None and early_at is not None
+    assert a_exited_at is not None and b_started_at is not None
+    assert phase_done_at <= early_at
+    assert early_at < a_exited_at
+    assert b_started_at < a_exited_at
+
+    _assert_free(stack)
+
+
+def test_early_release_timeout_reconciles_and_spares_next_holder(stack_factory):
+    # The synthesis release endpoint delays 4s while the early-release client
+    # gives up after 0.8s.  The detached reconciliation must recover this
+    # job's holder seat; the following synthesis-only job then gets the seat
+    # and the first job's closing holder-scoped cleanup must not touch it.
+    stack = stack_factory(
+        build_seconds=1.0,
+        early_release_timeout=0.8,
+        booking_env={
+            "SYNTHESIS_PHASE_SECONDS": "3.0",
+            "TIMING_PHASE_SECONDS": "1.5",
+        },
+    )
+    stack.set_fault("synthesis", release_delay_ms=4000)
+
+    first = stack.create_job(["synthesis", "timing"], name="timeout-A")
+
+    record = None
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        job = stack.get_job(first["job_id"])
+        record = job.get("early_release", {}).get("synthesis")
+        if record is not None and record.get("status") in {
+            "released",
+            "reconciled",
+            "failed",
+        }:
+            break
+        time.sleep(0.05)
+
+    assert record is not None and record["status"] == "reconciled", record
+    assert record["release"]["outcome"] == "timeout", record["release"]
+    assert record["reconcile"]["verified_absent"] is True
+    assert record["reconcile"]["remaining_after_recover"] == 0
+
+    # Remove the release delay so the closing sweep is fast.  The request
+    # already in flight on the license side keeps sleeping and its later
+    # token pop must be a no-op (the holder recover removed the lease).
+    stack.set_fault("synthesis", release_delay_ms=0)
+    stack.wait_occupied("synthesis", 0, timeout=5)
+
+    second = stack.create_job(["synthesis"], name="next-B")
+    stack.wait_status(second["job_id"], "building", timeout=10)
+    assert stack.seat_summary()["synthesis"]["holders"] == [second["job_id"]]
+
+    first_done = stack.wait_terminal(first["job_id"], timeout=25)
+    assert first_done["status"] == "succeeded", first_done
+    assert first_done["failure"] is None
+    assert first_done["cleanup"]["ok"] is True
+    assert first_done["cleanup"]["remaining_after_recover"] == {
+        "synthesis": 0,
+        "timing": 0,
+    }
+
+    # Right after A finishes its closing cleanup, B is still building on the
+    # synthesis seat: A's recover-by-holder(A) never reached holder(B)'s lease.
+    summary = stack.seat_summary()
+    assert summary["synthesis"]["occupied"] == 1, summary
+    assert summary["synthesis"]["holders"] == [second["job_id"]], summary
+    assert stack.direct_leases("synthesis", first["job_id"]) == []
+
+    second_done = stack.wait_terminal(second["job_id"], timeout=20)
+    assert second_done["status"] == "succeeded", second_done
+    _assert_free(stack)
+
+
+def test_early_release_disabled_keeps_both_seats_until_process_exit(stack_factory):
+    stack = stack_factory(
+        build_seconds=1.0,
+        booking_env={
+            "EARLY_RELEASE_ENABLED": "false",
+            "SYNTHESIS_PHASE_SECONDS": "1.0",
+            "TIMING_PHASE_SECONDS": "3.0",
+        },
+    )
+    job = stack.create_job(["synthesis", "timing"])
+    stack.wait_status(job["job_id"], "building")
+
+    # Well past the synthesis phase boundary but inside the timing phase.
+    time.sleep(1.8)
+    detail = stack.get_job(job["job_id"])
+    assert detail["status"] == "building"
+    assert detail["early_release"] == {}
+    summary = stack.seat_summary()
+    assert summary["synthesis"]["holders"] == [job["job_id"]]
+    assert summary["timing"]["holders"] == [job["job_id"]]
+
+    done = stack.wait_terminal(job["job_id"], timeout=20)
+    assert done["status"] == "succeeded", done
+    assert done["early_release"] == {}
+    assert done["cleanup"]["ok"] is True
+    _assert_free(stack)
+
+
+def test_timing_exit_cleanup_not_blocked_by_slow_synthesis_release(stack_factory):
+    # Closing sweeps run per service concurrently.  With the synthesis
+    # release delayed far past the cleanup timeout, the timing seat must be
+    # returned immediately after process exit while the job is still in
+    # "cleaning" (the synthesis sweep is still grinding).
+    stack = stack_factory(
+        build_seconds=1.0,
+        early_release_timeout=0.8,
+        booking_env={
+            "CLEANUP_TIMEOUT_SECONDS": "1.2",
+            "SYNTHESIS_PHASE_SECONDS": "1.0",
+            "TIMING_PHASE_SECONDS": "1.5",
+        },
+    )
+    stack.set_fault("synthesis", release_delay_ms=4000)
+    job = stack.create_job(["synthesis", "timing"])
+
+    stack.wait_status(job["job_id"], "cleaning", timeout=20)
+
+    timing_freed_while_cleaning = False
+    status_when_timing_free = None
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        timing_view = stack.client.get(f"{stack.timing_url}/seats", timeout=2).json()
+        if timing_view.get("occupied") == 0:
+            status_when_timing_free = stack.get_job(job["job_id"])["status"]
+            timing_freed_while_cleaning = status_when_timing_free == "cleaning"
+            break
+        time.sleep(0.05)
+
+    assert timing_freed_while_cleaning, (
+        f"timing not freed during cleaning; status={status_when_timing_free}"
+    )
+
+    done = stack.wait_terminal(job["job_id"], timeout=25)
+    assert done["status"] == "succeeded", done
+    cleanup = done["cleanup"]
+    assert cleanup["ok"] is True
+    assert cleanup["remaining_after_recover"] == {"synthesis": 0, "timing": 0}
+    per_service = {item["service"]: item for item in cleanup["per_service"]}
+    assert per_service["timing"]["release"]["outcome"] == "released"
+    assert per_service["timing"]["release"]["latency_ms"] < 1000
+    assert per_service["synthesis"]["verified_absent"] is True
+    _assert_free(stack)

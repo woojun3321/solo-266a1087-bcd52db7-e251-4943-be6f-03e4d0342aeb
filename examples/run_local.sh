@@ -24,7 +24,9 @@ LICENSE_SERVICE_ID=timing LICENSE_FEATURE=timing \
   "$PY" -m uvicorn license_service.app:app --host 127.0.0.1 --port 9102 &
 pids+=($!)
 LICENSE_SERVICES='{"synthesis":"http://127.0.0.1:9101","timing":"http://127.0.0.1:9102"}' \
-LICENSE_TIMEOUT_SECONDS=5 BUILD_SECONDS=3 \
+LICENSE_TIMEOUT_SECONDS=5 CLEANUP_TIMEOUT_SECONDS=5 \
+BUILD_SECONDS=4 SYNTHESIS_PHASE_SECONDS=4 TIMING_PHASE_SECONDS=4 \
+EARLY_RELEASE_ENABLED=true EARLY_RELEASE_TIMEOUT_SECONDS=1.5 \
   "$PY" -m uvicorn booking_service.app:app --host 127.0.0.1 --port 9200 &
 pids+=($!)
 
